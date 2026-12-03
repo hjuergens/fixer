@@ -397,11 +397,7 @@ impl Message {
 
             // Extract XML data length directly from TagValue before dropping pf.
             if tag == TAG_XML_DATA_LEN {
-                let mut len: isize = 0;
-                for &b in pf.value() {
-                    len = len * 10 + (b - b'0') as isize;
-                }
-                xml_data_len = len;
+                xml_data_len = parse_length(pf.value(), "XmlDataLen")?;
             }
 
             // Drop pf (mutable borrow) before classifying.
@@ -448,10 +444,7 @@ impl Message {
 
         // Validate body length from header.
         let body_length_tv = &self.fields[body_length_idx as usize];
-        let mut bl: isize = 0;
-        for &b in body_length_tv.value() {
-            bl = bl * 10 + (b - b'0') as isize;
-        }
+        let bl = parse_length(body_length_tv.value(), "BodyLength")?;
         if bl != computed_length && !xml_data_msg {
             return Err(ParseError {
                 orig_error: format!("Incorrect Message Length, expected {bl} , got {computed_length}"),
@@ -701,13 +694,43 @@ fn extract_xml_data_field<'a>(
             std::str::from_utf8(buffer).unwrap_or("<invalid utf8>")
         ),
     })?;
-    end_index += data_len as usize + 1;
-    let buffer_slice = buffer.get(..(end_index + 1)).unwrap();
+    // `data_len` comes off the wire: a value past the end of the message
+    // must be a parse error, not a panic. A panic here unwinds through the
+    // session's own task, which then stays dead until the process restarts.
+    let too_short = || ParseError {
+        orig_error: format!("XmlDataLen {data_len} exceeds the remaining message"),
+    };
+    end_index = end_index
+        .checked_add(data_len as usize)
+        .and_then(|i| i.checked_add(1))
+        .ok_or_else(too_short)?;
+    let buffer_slice = buffer.get(..=end_index).ok_or_else(too_short)?;
     parsed_field_bytes
         .parse(buffer_slice)
         .map_err(|err| ParseError { orig_error: err })?;
 
-    Ok(buffer.get((end_index + 1)..).unwrap())
+    Ok(&buffer[end_index + 1..])
+}
+
+/// Parses a length field (`BodyLength`, `XmlDataLen`): ASCII digits only,
+/// no sign, no overflow. Both arrive from the counterparty, so anything else
+/// is a `ParseError` rather than wrapping arithmetic (or, with overflow
+/// checks on, a panic).
+fn parse_length(value: &[u8], field: &str) -> Result<isize, ParseError> {
+    let invalid = || ParseError {
+        orig_error: format!("invalid {field}: {}", String::from_utf8_lossy(value)),
+    };
+    if value.is_empty() {
+        return Err(invalid());
+    }
+    value.iter().try_fold(0_isize, |len, &b| {
+        if !b.is_ascii_digit() {
+            return Err(invalid());
+        }
+        len.checked_mul(10)
+            .and_then(|len| len.checked_add(isize::from(b - b'0')))
+            .ok_or_else(invalid)
+    })
 }
 
 fn extract_field<'a>(
@@ -786,6 +809,46 @@ mod tests {
             msg.header.field_map.has(TAG_XML_DATA),
             "Expected xmldata tag"
         );
+    }
+
+    /// A message with `XmlDataLen` set to `value` and correct framing
+    /// otherwise, so the length field is the only thing wrong with it.
+    fn with_xml_data_len(value: &str) -> Vec<u8> {
+        let after_length = format!(
+            "35=n\x0134=2\x0149=A\x0152=20261203-09:00:00.000\x0156=B\x01212={value}\x01213=<x/>\x01"
+        );
+        let head = format!("8=FIX.4.4\x019={}\x01{after_length}", after_length.len());
+        let checksum = head.bytes().map(u32::from).sum::<u32>() % 256;
+        format!("{head}10={checksum:03}\x01").into_bytes()
+    }
+
+    #[test]
+    fn test_xml_data_len_from_the_wire_is_a_parse_error_not_a_panic() {
+        // Each used to panic: past the end on `unwrap()` (in release too),
+        // the others on u8/isize overflow with overflow checks on. A panic
+        // here kills the session's task for good.
+        for value in ["100000", "-1", "18446744073709551616", "", "1e3", "ÿ"] {
+            let mut msg = Message::new();
+            let res = msg.parse_message(&with_xml_data_len(value));
+            assert!(res.is_err(), "XmlDataLen={value:?} should not parse");
+        }
+        let mut msg = Message::new();
+        assert!(
+            msg.parse_message(&with_xml_data_len("4")).is_ok(),
+            "the exact length still parses"
+        );
+    }
+
+    #[test]
+    fn test_malformed_body_length_is_a_parse_error_not_a_panic() {
+        for value in ["-5", "99999999999999999999", "", "5x"] {
+            let raw = format!("8=FIX.4.4\x019={value}\x0135=0\x0110=000\x01");
+            let mut msg = Message::new();
+            assert!(
+                msg.parse_message(raw.as_bytes()).is_err(),
+                "BodyLength={value:?} should not parse"
+            );
+        }
     }
 
     #[test]
